@@ -150,7 +150,7 @@ class UNetRecurrent(BaseUNet):
         """
 
         # head
-        x = self.head(x)
+        x = self.head(x) # torch.Size([1, 5, 184, 240]) -> torch.Size([1, 32, 184, 240])
         head = x
 
         if prev_states is None:

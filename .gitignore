@@ -1,0 +1,21 @@
+asmk/
+datasets
+logs
+checkpoints/
+pretrained/
+
+# VSCode settings
+.vscode/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Output and generated files
+output/
+rgb_image.png
+
+# Weights & Biases logs
+wandb/

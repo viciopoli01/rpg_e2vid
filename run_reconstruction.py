@@ -30,6 +30,15 @@ if __name__ == "__main__":
     parser.add_argument('--skipevents', default=0, type=int)
     parser.add_argument('--suboffset', default=0, type=int)
     parser.add_argument('--compute_voxel_grid_on_cpu', dest='compute_voxel_grid_on_cpu', action='store_true')
+    parser.add_argument('--width', dest='width', type=int, default=None,
+                        help='If set, will override the width read from the event file header')
+    parser.add_argument('--height', dest='height', type=int, default=None,
+                        help='If set, will override the height read from the event file header')
+    parser.add_argument('--calib', type=str, default=None,
+                        help='Path to the calibration file. If not None, the reconstructed images will be undistorted.')
+    parser.add_argument('--img_gt', type=str, default=None,
+                        help='Path to the ground truth image file. If not None, the reconstructed images will be compared to this file.')
+
     parser.set_defaults(compute_voxel_grid_on_cpu=False)
 
     set_inference_options(parser)
@@ -39,10 +48,19 @@ if __name__ == "__main__":
     # Read sensor size from the first first line of the event file
     path_to_events = args.input_file
 
-    header = pd.read_csv(path_to_events, delim_whitespace=True, header=None, names=['width', 'height'],
-                         dtype={'width': np.int, 'height': np.int},
-                         nrows=1)
-    width, height = header.values[0]
+    if args.width is not None and args.height is not None:
+        width = args.width
+        height = args.height
+        print('Overriding sensor size from command line: {} x {}'.format(width, height))
+    elif args.img_gt is not None:
+        import cv2
+        img_gt = cv2.imread(args.img_gt, cv2.IMREAD_GRAYSCALE)
+        height, width = img_gt.shape
+    else:
+        header = pd.read_csv(path_to_events, delim_whitespace=True, header=None, names=['width', 'height'],
+                            dtype={'width': int, 'height': int},
+                            nrows=1)
+        width, height = header.values[0]
     print('Sensor size: {} x {}'.format(width, height))
 
     # Load model
