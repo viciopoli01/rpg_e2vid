@@ -8,7 +8,11 @@ from pathlib import Path
 import cv2
 from image_reconstructor import ImageReconstructor
 from model.model import E2VIDRecurrent
+from torch.utils.data import IterableDataset, DataLoader
+import subprocess
+from torch.utils.data import get_worker_info
 
+import pandas as pd
 
 class ReconstructorOptions:
     """Options class for ImageReconstructor initialization"""
@@ -130,7 +134,7 @@ def init_dataloader(args, mode='train'):
 
     reconstructor = ImageReconstructor(model, height, width, model.num_bins, options)
     
-    return MultiFileEMASt3RImageReader(
+    dataset = MultiFileEMASt3RImageReader(
             folder_paths=data_paths,
             image_reconstructor=reconstructor,
             width=reconstructor.width, 
@@ -140,9 +144,9 @@ def init_dataloader(args, mode='train'):
             shuffle=False  # Randomly order files for training
         )
 
+    return DataLoader(dataset, batch_size=8, shuffle=False, num_workers=0, pin_memory=False)
 
-
-class MultiFileEMASt3RImageReader:
+class MultiFileEMASt3RImageReader(IterableDataset):
     """
     Event reader that yields both voxel grids and reconstructed images from multiple folders.
     Each folder should contain:
@@ -150,7 +154,7 @@ class MultiFileEMASt3RImageReader:
     - images/frame_00000000.png, images/frame_00000001.png, etc.: ground truth frames
     """
     def __init__(self, folder_paths, image_reconstructor, width, height, 
-                 duration_ms=50.0, start_index=0, num_bins=5, device='cpu',
+                 duration_ms=10.0, start_index=0, num_bins=5, device='cpu',
                  shuffle=True, load_gt_images=True):
         """
         Args:
@@ -173,6 +177,7 @@ class MultiFileEMASt3RImageReader:
         self.start_index = start_index
         self.event_tensor_id = 0
         self.load_gt_images = load_gt_images
+        self.lines = []
         
         # Collect and validate folders
         self.folders = self._collect_and_validate_folders(folder_paths)
@@ -201,8 +206,13 @@ class MultiFileEMASt3RImageReader:
         # Open first folder
         self._open_next_folder()
 
+
+    def _count_lines_wc(self, file_path):
+        result = subprocess.run(['wc', '-l', file_path], stdout=subprocess.PIPE, text=True)
+        return int(result.stdout.split()[0])
+
     def __len__(self):
-        return len(self.folders)
+        return sum(a for a in self.lines)
     
     def _collect_and_validate_folders(self, folder_paths):
         """
@@ -240,16 +250,23 @@ class MultiFileEMASt3RImageReader:
             else:
                 print(f"Warning: No images/ directory found in: {folder_path}")
             
+            # Count lines in events file for progress tracking
+            num_lines = self._count_lines_wc(events_file)
+            self.lines += [num_lines]
+
             # Add to valid folders
             folder_info = {
                 'path': str(folder_path),
                 'events_file': str(events_file),
                 'gt_images': gt_images,
-                'name': folder_path.name
+                'name': folder_path.name,
+                'num_events': num_lines
             }
             valid_folders.append(folder_info)
             print(f"Added valid folder: {folder_path}")
         
+        print(f"\033[94mTotal lines: {self.__len__()}\033[0m")
+
         if not valid_folders:
             raise ValueError(f"No valid folders found in provided paths: {folder_paths}")
         
@@ -289,7 +306,45 @@ class MultiFileEMASt3RImageReader:
                 break
     
     def __iter__(self):
-        return self
+        worker_info = get_worker_info()
+        if worker_info is None:
+            # Single-worker
+            folders = self.folders
+        else:
+            # Multi-worker: split folders evenly among workers
+            per_worker = int(len(self.folders) / worker_info.num_workers)
+            # folders must be divisible by num_workers
+            if len(self.folders) % worker_info.num_workers != 0:
+                raise ValueError("Number of folders must be divisible by number of workers")
+            worker_id = worker_info.id
+            start = worker_id * per_worker
+            end = start + per_worker if worker_id != worker_info.num_workers - 1 else len(self.folders)
+            folders = self.folders[start:end]
+        return self._folder_generator(folders)
+
+    def _folder_generator(self, folders):
+        """
+        Generator over folders that yields:
+            (reconstructed_image, voxel_grid, timestamp, gt_image, folder_info)
+        """
+        self.current_folder_index = 0
+        while self.current_folder_index < len(folders):
+            self._open_next_folder()  # open current folder
+            
+            while True:
+                try:
+                    result = self._read_next_window()
+                    if result is None:
+                        break
+                    yield result  # <-- yield, not return
+                except StopIteration:
+                    break  # folder exhausted
+            
+            self.current_folder_index += 1
+
+        # close the last folder file if still open
+        if self.current_file:
+            self.current_file.close()
 
     def reset(self):
         """Reset to beginning for new epoch"""
@@ -300,35 +355,6 @@ class MultiFileEMASt3RImageReader:
         self.current_file = None
         self.event_tensor_id = 0
         self._open_next_folder()
-    
-    def __next__(self):
-        """
-        Returns:
-            tuple: (reconstructed_image, voxel_grid, timestamp, gt_image, folder_info)
-                - reconstructed_image: numpy array of reconstructed intensity image
-                - voxel_grid: torch tensor [num_bins, height, width] 
-                - timestamp: timestamp of the last event in the window
-                - gt_image: numpy array of ground truth image (or None if not available)
-                - folder_info: dict with folder information
-        """
-        while self.current_folder_index < len(self.folders):
-            try:
-                result = self._read_next_window()
-                if result is not None:
-                    return result
-            except StopIteration:
-                # Current folder is exhausted, move to next folder
-                self.current_folder_index += 1
-                if self.current_folder_index < len(self.folders):
-                    self._open_next_folder()
-                    continue
-                else:
-                    break
-        
-        # No more folders
-        if self.current_file:
-            self.current_file.close()
-        raise StopIteration("All folders processed")
     
     def resize_image_torch(self, image, target_size=512):
         """Concise PyTorch image resizing"""
@@ -418,9 +444,9 @@ class MultiFileEMASt3RImageReader:
                 # make reconstructed image a 3 channels
                 reconstructed_image = reconstructed_image.repeat(3, 1, 1)
                 # add a channel dimension to reconstructed_image
-                reconstructed_image = reconstructed_image[np.newaxis, :, :]
+                # reconstructed_image = reconstructed_image[np.newaxis, :, :]
                 # voxel_grid = voxel_grid[np.newaxis, :, :, :]
-                return reconstructed_image, voxel_grid.clone(), t, gt_image #, folder_info
+                return reconstructed_image, voxel_grid.clone().squeeze(0), t, gt_image #, folder_info
         
         # Handle remaining events at end of folder
         if event_list:
@@ -443,10 +469,10 @@ class MultiFileEMASt3RImageReader:
             # make reconstructed image a 3 channels
             reconstructed_image = reconstructed_image.repeat(3, 1, 1)
             # add a channel dimension to reconstructed_image
-            reconstructed_image = reconstructed_image[np.newaxis, :, :]
+            # reconstructed_image = reconstructed_image[np.newaxis, :, :]
             
             self.event_tensor_id += 1
-            return reconstructed_image, voxel_grid.clone(), event_list[-1][0], gt_image
+            return reconstructed_image, voxel_grid.clone().squeeze(0), event_list[-1][0], gt_image
         
         # No more events in this folder
         raise StopIteration
@@ -614,3 +640,4 @@ class MultiFileEMASt3RImageReader:
         """
         self.gt_frame_mode = mode
         print(f"GT frame selection mode set to: {mode}")
+
